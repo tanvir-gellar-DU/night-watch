@@ -72,13 +72,13 @@ async def night(c, k):
         earlier = s - 3
         want = "DECLINE" if earlier >= k + 3 else "APPROVE"
         if by[s].get("decision") != want:
-            fails.append((sid, f"seq {s} want {want}", by[s].get("decision"), by[s].get("facts")))
+            fails.append((sid, f"seq {s} want {want}", by[s]))
             break
     await post(c, ev(sid, 29, "SESSION_END", 4))
 
 
 async def main():
-    async with httpx.AsyncClient(base_url=URL, timeout=15) as c:
+    async with httpx.AsyncClient(base_url=URL, timeout=15, limits=httpx.Limits(max_connections=1000, max_keepalive_connections=1000)) as c:
         t0 = time.time()
         await asyncio.gather(*(night(c, k) for k in range(NIGHTS)))
         print(f"{NIGHTS} nights, {len(lat)} requests in {time.time() - t0:.1f}s; "

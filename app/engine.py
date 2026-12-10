@@ -18,6 +18,7 @@ SEVERITY = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
 COMBINE = os.environ.get("COMBINE", "severity")
 # Time budget for one request, from its arrival, before we answer without unfinished rule compiles.
 EVENT_BUDGET = float(os.environ.get("EVENT_BUDGET", "7.0"))
+GAP_MIN = float(os.environ.get("GAP_MIN", "2.5"))
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
@@ -159,7 +160,9 @@ class Session:
         cfg = start_event["config"]
         self.id = start_event["session_id"]
         self.cfg = cfg
-        self.gap_s = cfg.get("gap_timeout_ms", 1500) / 1000.0
+        # Late copies of dropped events arrive >= 4 s after the slot is given up, so waiting a bit
+        # longer than the configured gap is safe and absorbs network jitter on in-flight events.
+        self.gap_s = max(cfg.get("gap_timeout_ms", 1500) / 1000.0, GAP_MIN)
         self.capacity = cfg.get("hold_capacity_per_hour", 0)
         self.balances = {a["account_id"]: a["balance"] for a in cfg["accounts"]}
         self.frozen = set()

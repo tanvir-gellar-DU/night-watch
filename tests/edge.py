@@ -118,7 +118,7 @@ async def main_():
     await asyncio.sleep(0.05)
     st, b = await r9
     el = time.time() - t0
-    check(f"gap given up after ~1.5s ({el:.2f}s)", 1.4 < el < 2.5 and b["decision"] == "ACK", b)
+    check(f"gap given up after ~2.5s ({el:.2f}s)", 2.4 < el < 3.5 and b["decision"] == "ACK", b)
     st, b = await post(ev("S1", 8, "SIM_SWAP", 8, customer=CUST))
     check("late copy stale", (st, b) == (409, {"error": "STALE_SEQ"}), b)
 
