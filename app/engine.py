@@ -55,28 +55,43 @@ class Ruleset:
         rules = [r for r in rules if r.get("enabled") is True]
         rules.sort(key=lambda r: (r.get("priority", 0), str(r.get("id", ""))))
         self.rules = rules
-        self.tasks = []
+        self.texts = [r.get("text", "") for r in rules]
+        self.task = None
 
     def start(self):
-        if not self.tasks:
-            self.tasks = [asyncio.ensure_future(compiler.compile_rule(r)) for r in self.rules]
+        if self.task is None:
+            self.task = asyncio.ensure_future(compile_with_retry(self.texts))
         return self
 
     async def compiled(self, deadline):
         """Compiled enabled rules in evaluation order; rules not ready by deadline are skipped."""
         self.start()
-        pending = [t for t in self.tasks if not t.done()]
-        if pending:
+        if not self.task.done():
             remaining = deadline - time.monotonic()
             if remaining > 0:
-                await asyncio.wait(pending, timeout=remaining)
+                await asyncio.wait([self.task], timeout=remaining)
         out = []
-        for r, t in zip(self.rules, self.tasks):
-            if t.done() and not t.cancelled() and t.exception() is None and t.result() is not None:
-                out.append(t.result())
-            elif not t.done():
-                log.error("rule %s not compiled in time; skipped for this event", r.get("id"))
+        for r, text in zip(self.rules, self.texts):
+            c = compiler._cache.get(text)
+            if c is not None:
+                out.append(dict(c, id=r["id"]))
+            else:
+                log.error("rule %s not compiled (yet); skipped for this event", r.get("id"))
         return out
+
+
+async def compile_with_retry(texts, total=180.0):
+    """Keep trying (rate limits clear within a minute) until every text compiles or time is up."""
+    t_end = time.monotonic() + total
+    delay = 3.0
+    while True:
+        res = await compiler.compile_texts(texts)
+        missing = [t for t in texts if res.get(t) is None]
+        if not missing or time.monotonic() > t_end:
+            return
+        await asyncio.sleep(delay)
+        delay = min(delay * 1.5, 20.0)
+        texts = missing
 
 
 # ---------------------------------------------------------------- conditions
@@ -177,8 +192,7 @@ class Session:
         fut = asyncio.get_running_loop().create_future()
         self.buffer[s] = {"key": key, "event": e, "fut": fut, "arrival": time.monotonic()}
         if e["type"] == "RULES_UPDATE":  # start compiling now, even before its turn
-            for r in Ruleset(e.get("rules")).rules:
-                asyncio.ensure_future(_quiet(compiler.compile_text(r.get("text", ""))))
+            asyncio.ensure_future(_quiet(compile_with_retry(Ruleset(e.get("rules")).texts)))
         self.arrived.set()
         if self.drain_task is None or self.drain_task.done():
             self.drain_task = asyncio.ensure_future(self._drain())

@@ -1,4 +1,8 @@
-"""Compile spoken English rule texts into exact rules via an LLM (OpenRouter)."""
+"""Compile spoken English rule texts into exact rules with an LLM.
+
+Token-frugal for free tiers: one request per batch of uncached texts, models tried in order
+(fall through on rate limit / error), results cached by exact text.
+"""
 import asyncio
 import json
 import logging
@@ -12,12 +16,14 @@ from .keywords import ALL_KEYWORDS
 
 log = logging.getLogger("compiler")
 
-API_URL = "https://openrouter.ai/api/v1/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODELS = [m.strip() for m in os.environ.get(
-    "OPENROUTER_MODELS", "anthropic/claude-opus-5.5,anthropic/claude-sonnet-5.5").split(",") if m.strip()]
-# After the first valid answer arrives, wait at most this long for a more preferred model.
-PREFER_GRACE = float(os.environ.get("PREFER_GRACE", "2.5"))
-CALL_TIMEOUT = float(os.environ.get("CALL_TIMEOUT", "25"))
+    "MODELS",
+    "groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,groq:openai/gpt-oss-20b,"
+    "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free").split(",") if m.strip()]
+REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "low")
+CALL_TIMEOUT = float(os.environ.get("CALL_TIMEOUT", "30"))
 CACHE_FILE = os.environ.get("COMPILE_CACHE", os.path.join(os.path.dirname(__file__), "..", "compile_cache.json"))
 
 OPS = {"eq", "neq", "gt", "gte", "lt", "lte", "in", "not_in", "contains_any", "is_missing"}
@@ -26,95 +32,74 @@ REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD
            "DORMANT_REACTIVATION", "NONE"}
 
 SYSTEM_PROMPT = r"""
-You compile a bank risk desk's spoken English fraud rule into an exact JSON rule. Output ONLY one JSON object, no prose.
+Compile each spoken English bank fraud rule into exact JSON. Reply with ONLY: {"rules":[<rule for text 1>, <rule for text 2>, ...]} in input order.
+rule = {"when": cond, "decision": "APPROVE"|"HOLD"|"DECLINE", "reason": R, "freeze": bool, "stop": bool}
+cond = {"fact": keyword, "op": op, "value": v} | {"all":[cond,...]} | {"any":[cond,...]} | {"not": cond}
+op: eq neq gt gte lt lte in not_in contains_any is_missing
+R: ACCOUNT_TAKEOVER "as an account takeover" | MULE_ACTIVITY "as mule activity" | SOCIAL_ENGINEERING_SCAM "as a social engineering scam" | CARD_TESTING "as card testing" | DORMANT_REACTIVATION "as a dormant reactivation" | NONE "with no fraud reason"
+"approve it"=APPROVE, "hold it (for the analysts)"=HOLD, "decline it"=DECLINE. freeze=true only if "freeze the account". stop: "don't check any further rules"=true, "keep checking the rest"=false.
 
-OUTPUT FORMAT
-{"when": <condition>, "decision": "APPROVE"|"HOLD"|"DECLINE", "reason": <reason>, "freeze": true|false, "stop": true|false}
-condition := {"fact": <keyword>, "op": <op>, "value": <json value>}
-           | {"all": [condition, ...]} | {"any": [condition, ...]} | {"not": condition}
-op := eq | neq | gt | gte | lt | lte | in | not_in | contains_any | is_missing
-reason := ACCOUNT_TAKEOVER ("as an account takeover") | MULE_ACTIVITY ("as mule activity") |
-          SOCIAL_ENGINEERING_SCAM ("as a social engineering scam") | CARD_TESTING ("as card testing") |
-          DORMANT_REACTIVATION ("as a dormant reactivation") | NONE ("with no fraud reason")
-decision words: "approve it" -> APPROVE, "hold it (for the analysts)" -> HOLD, "decline it" -> DECLINE.
-freeze: true only if it says "freeze the account"; otherwise false.
-stop: "don't check any further rules" -> true; "keep checking the rest" -> false.
+CONVENTIONS (exact)
+- "X or more"/"at least X"=gte; "X or less"/"no more than X"=lte; "more than X"=gt; "less than X"=lt.
+- "is not equal to"/"is something other than"=neq. "it is not the case that ..."={"not":...} over exactly that group. "is missing or null"=is_missing (value null).
+- "is one of"=in; "is none of"=not_in (array, even one element); "contains any of these, ignoring case: ..."=contains_any. Empty lists said explicitly -> []. "all of an empty list of conditions"={"all":[]}; "any one of an empty list of conditions"={"any":[]}.
+- "both A and B"/"all of these"/"N things"/"three things come together"=all; "either A or B"/"any one of these"=any. Conditions joined by "and" = all. Keep nesting exactly as spoken.
+- Copy numbers exactly. Quoted strings exactly (case, spaces, Bangla), no quotes.
+- Types: true/false/null. Named type wins: "the number 1"->1, "the string \"7000\""->"7000". Never coerce.
+- Enums in plain words: rail NPSB|BEFTN|RTGS|INTERNAL ("sent by RTGS"); segment STUDENT|SALARIED|BUSINESS|ELDERLY|EXPAT_FAMILY|GENERAL ("elderly customers"->"ELDERLY"); age_band "18-25"|"26-35"|"36-45"|"46-59"|"60+" ("aged 60 or more"-> age_band eq "60+"); entry_mode ONLINE|POS ("at a point of sale"->"POS"); verdict FRAUD|LEGIT; event types TRANSFER MFS_CASHOUT CARD_TXN BILL_PAY SALARY_CREDIT REMITTANCE_IN LOGIN DEVICE_CHANGE SIM_SWAP PASSWORD_RESET BENEFICIARY_ADD ANALYST_VERDICT.
+- Encode every part said, nothing extra. The text decides even if it looks wrong.
+- "a transfer to a payee they have never paid before" = counterparty.is_new eq true (no event.type check). Use event.type only when the text restricts the event kind by itself.
+- Something not in the table (a risk score, a window not listed e.g. failed logins in 15 minutes) -> fact "undefined.<name>", still encode the comparison. Never substitute a near match.
+- "the memo" = event.memo (this event); f.last_memo / f.last_out_memo only for the memo of an EARLIER payment.
 
-HOW THE DESK SPEAKS (strict conventions, follow exactly)
-- Boundaries: "X or more"/"at least X" -> gte; "X or less"/"no more than X" -> lte; "more than X" -> gt; "less than X" -> lt.
-- "is not equal to"/"is something other than" -> neq. "it is not the case that ..." -> {"not": ...} over exactly the group it covers. "is missing or null" -> is_missing (value null).
-- "is one of ..." -> in (array, every element in order). "is none of ..." -> not_in (array, even for one element). "contains any of these, ignoring case: ..." -> contains_any (array of strings, copy each exactly as quoted).
-- Empty list said explicitly: "one of an empty list of values, which is never true" -> {"op":"in","value":[]}; "none of an empty list" -> not_in []; "contains any of an empty list" -> contains_any []. "all of an empty list of conditions are met, which is always true" -> {"all": []}; "any one of an empty list of conditions" -> {"any": []}.
-- Grouping: "both A and B" -> all; "either A or B" -> any; "all of these: ..." -> all; "any one of these: ..." -> any; "N things: ..." / "when three things come together" -> all. Top-level conditions joined by "and" -> all. Keep the nesting exactly as spoken. A rule with a single condition may be that leaf alone.
-- Numbers are digits; copy exactly (may be negative or huge). Quoted strings are copied EXACTLY (case, spaces, Bangla) without the quotes.
-- Types: booleans -> true/false; "null" -> null. If the type is named, use it: "the number 1" -> 1 (number), "the string \"7000\"" -> "7000" (string), "the string \"true\"" -> "true". Never coerce types yourself.
-- Published enums may be said in plain words: rails NPSB, BEFTN, RTGS, INTERNAL ("sent by RTGS" -> event.rail eq "RTGS"); segments STUDENT, SALARIED, BUSINESS, ELDERLY, EXPAT_FAMILY, GENERAL ("elderly customers" -> event.customer.segment eq "ELDERLY"; "expat family" -> "EXPAT_FAMILY"); age bands "18-25","26-35","36-45","46-59","60+" ("aged 60 or more" -> event.customer.age_band eq "60+", "aged 26 to 35" -> "26-35"); entry modes ONLINE, POS ("at a point of sale"/"in person" -> "POS"); verdicts FRAUD, LEGIT; event types TRANSFER, MFS_CASHOUT, CARD_TXN, BILL_PAY, SALARY_CREDIT, REMITTANCE_IN, LOGIN, DEVICE_CHANGE, SIM_SWAP, PASSWORD_RESET, BENEFICIARY_ADD, ANALYST_VERDICT.
-- Nothing extra: encode every part of the condition that is said, and nothing else. Do not add checks of your own. The text decides, even if it looks like a mistake.
-- "a transfer to a payee they have never paid before" / "a new payee" -> {"fact":"counterparty.is_new","op":"eq","value":true} (do NOT add an event.type check for it). Only add event.type when the text explicitly restricts the kind of event by itself (e.g. "if this is an MFS cash-out", "for card payments").
-- "Outgoing payments" are always said with their four kinds (transfers, MFS cash-outs, card payments or bill payments).
-- If the text mentions something NOT defined in the keyword table below (e.g. a risk score, a feature over a window that is not listed, e.g. failed logins in 15 minutes), use a fact name starting with "undefined." (e.g. "undefined.risk_score", "undefined.failed_logins_15m") and still encode the comparison as spoken. Never substitute a near match with a different window or a different meaning.
-
-KEYWORD TABLE (use these exact keywords)
-Event fields (read from the current event):
-event.type; event.amount (amount in Taka); event.account_id (customer's own account); event.customer.id; event.customer.segment; event.customer.age_band; event.customer.account_age_days (days since account opened); event.customer.last_active_days (days since last active before tonight); event.customer.avg_monthly_out (average monthly outgoing amount); event.customer.home_geo (usual city/district); event.geo (where this event was made); event.device_id (device used); event.rail; event.memo (free text the customer wrote); event.counterparty.account_id (payee's account); event.counterparty.bank (payee's bank); event.counterparty.name (payee's name); event.counterparty.first_seen (date first paid this payee); event.agent_id (MFS agent); event.card_id; event.merchant.id; event.merchant.category (what the merchant sells); event.merchant.country; event.entry_mode; event.biller_category (kind of bill); event.source (who paid the salary); event.source_country (where the remittance came from); event.success (whether login worked); event.old_device_id; event.new_device_id; event.method (how password was reset); event.beneficiary.account_id; event.beneficiary.bank; event.beneficiary.name; event.ref_seq; event.verdict.
-
-Built-in facts:
-account.balance = what the customer could still spend from the account just before this event (available balance).
-txn.hour = hour on a Dhaka clock when the event happened, 0-23.
-txn.geo_is_home = (boolean) the event's place is exactly the customer's usual city/home.
-txn.amount_pct_of_monthly_avg = amount as a whole percentage of the customer's average monthly outgoing amount.
-counterparty.is_new = (boolean) transfer to a payee this customer has never paid before.
-counterparty.first_seen_days = how many days ago (Dhaka calendar) the customer first paid this payee.
-counterparty.confirmed_fraud = (boolean) the analysts have confirmed this payee as a fraudster.
-counterparty.mins_since_beneficiary_add = full minutes since this customer last added this payee as a beneficiary.
-
-Features ("before this event" = in the N minutes before it, both ends included; "current also counts" means the wording includes this event, e.g. "including this one"; otherwise only earlier events count). "Outgoing payments" = transfers, MFS cash-outs, card payments or bill payments.
-f.agents_90m = number of different MFS agents among MFS cash-outs from the same account in the 90 minutes before, INCLUDING this one.
-f.bills_20m = number of earlier bill payments from the same account in the 20 minutes before.
-f.card_30m = number of earlier card payments with the same card in the 30 minutes before.
-f.card_cnt_5m = number of earlier card payments with the same card in the 5 minutes before.
-f.card_count_10m = number of earlier card payments with the same card in the 10 minutes before.
-f.card_txn_15m = number of earlier card payments with the same card in the 15 minutes before.
-f.card_max_120m = largest amount among card payments with the same card in the 120 minutes before, INCLUDING this one.
-f.card_max_30m = largest amount among earlier card payments with the same card in the 30 minutes before (not this one).
-f.small_card_10m = number of earlier card payments with the same card of at most 100 Taka in the 10 minutes before.
-f.cash_count_60m = number of earlier MFS cash-outs by the same CUSTOMER in the 60 minutes before.
-f.cash_max_45m = largest amount among earlier MFS cash-outs from the same account in the 45 minutes before.
-f.cashouts_10m = number of earlier MFS cash-outs from the same ACCOUNT in the 10 minutes before.
-f.cp_senders_30m = number of different sending accounts among transfers to the same payee account in the 30 minutes before, INCLUDING this one.
-f.senders_15m = number of different sending accounts among transfers to the same payee account in the 15 minutes before, INCLUDING this one.
-f.senders_to_cp_60m = number of different sending accounts among transfers to the same payee account in the 60 minutes before, INCLUDING this one.
-f.payers_60m = number of different sending accounts among EARLIER transfers to the same payee account in the 60 minutes before (NOT including this one).
-f.cust_amt_60m = sum of amounts over earlier transfers or logins of the same customer in the 60 minutes before.
-f.dev_big_60m = number of earlier transfers or MFS cash-outs from the same device of at least 10000 Taka in the 60 minutes before.
-f.dev_fail_30m = number of earlier failed logins on the same DEVICE in the 30 minutes before.
-f.dev_people_60m = number of different customers among earlier logins or transfers on the same device in the 60 minutes before.
-f.devices_60m = number of different devices among earlier logins of the same customer in the 60 minutes before.
-f.failed_25m = number of earlier failed logins of the same customer in the 25 minutes before.
-f.failed_logins_20m, f.failed_logins_30m, f.failed_logins_45m, f.failed_logins_60m = number of earlier failed logins of the same customer in the 20/30/45/60 minutes before. (No other windows exist.)
-f.last_memo = memo of the latest earlier transfer from the same account.
-f.last_out_memo = memo of the latest earlier transfer or MFS cash-out from the same account.
-f.last_reset_method = method of the customer's latest earlier password reset.
-f.mins_since_device_change = minutes since the customer's latest device change.
-f.mins_since_fail = minutes since the customer's latest failed login.
-f.mins_since_login = minutes since the customer's latest successful login.
-f.mins_since_out = minutes since the account's latest outgoing payment.
-f.mins_since_reset = minutes since the customer's latest password reset.
-f.mins_since_sim_swap = minutes since the customer's latest SIM swap ("SIM was swapped 60 minutes ago or less" -> lte 60).
-f.new_device = the new device of the customer's latest device change.
-f.out_cnt_60m = number of earlier outgoing payments from the same account in the 60 minutes before.
-f.out_count_10m, f.out_count_15m, f.out_count_20m, f.out_count_25m, f.out_count_30m = number of earlier outgoing payments from the same account in the 10/15/20/25/30 minutes before. (60 is f.out_cnt_60m; no other windows.)
-f.out_new_sum_90m = sum of amounts of earlier transfers from the same account to payees never paid before, in the 90 minutes before.
-f.out_sum_15m, f.out_sum_30m, f.out_sum_60m, f.out_sum_90m = sum of amounts of earlier outgoing payments from the same account in the 15/30/60/90 minutes before (not this one).
-f.out_sum_30m_inc = sum of amounts of outgoing payments from the same account in the 30 minutes before, INCLUDING this one.
-f.tr_max_60m = largest amount among earlier transfers from the same account in the 60 minutes before.
+KEYWORDS (write them exactly, with the "event." / "f." prefix)
+Event fields: event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days (days since last active), event.customer.avg_monthly_out, event.customer.home_geo, event.geo (where made), event.device_id, event.rail, event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source (salary payer), event.source_country (remittance origin), event.success (login worked), event.old_device_id, event.new_device_id, event.method (password reset method), event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict.
+Built-ins: account.balance (available balance just before), txn.hour (Dhaka hour 0-23), txn.geo_is_home (bool: made in customer's home place), txn.amount_pct_of_monthly_avg (amount as whole % of avg monthly outgoing), counterparty.is_new (bool, payee never paid before), counterparty.first_seen_days (days since first paid this payee), counterparty.confirmed_fraud (bool, analysts confirmed payee as fraudster), counterparty.mins_since_beneficiary_add (minutes since customer added this payee as beneficiary).
+Features. Window = "in the N minutes before this one". INC = this event also counts ("including this one"/"counting this one too"); otherwise earlier events only. OUT = outgoing payments (transfers, MFS cash-outs, card payments or bill payments). Use the keyword whose description fits; it is defined even if worded differently.
+f.out_count_10m / f.out_count_15m / f.out_count_20m / f.out_count_25m / f.out_count_30m: number of earlier OUT from same account in 10/15/20/25/30 min
+f.out_cnt_60m: number of earlier OUT from same account in 60 min
+f.out_sum_15m / f.out_sum_30m / f.out_sum_60m / f.out_sum_90m: total amount of earlier OUT from same account in N min
+f.out_sum_30m_inc: total amount of OUT from same account in 30 min, INC
+f.out_new_sum_90m: total amount of earlier transfers to never-paid-before payees from same account, 90 min
+f.tr_max_60m: largest earlier transfer from same account, 60 min
+f.mins_since_out: minutes since the account's latest earlier OUT
+f.bills_20m: number of earlier bill payments from same account, 20 min
+f.cashouts_10m: number of earlier MFS cash-outs from same ACCOUNT, 10 min
+f.cash_count_60m: number of earlier MFS cash-outs by same CUSTOMER, 60 min
+f.cash_max_45m: largest earlier MFS cash-out from same account, 45 min
+f.agents_90m: number of different MFS agents among cash-outs from same account, 90 min, INC
+f.card_cnt_5m: number of earlier card payments with same card, 5 min
+f.card_count_10m: number of earlier card payments with same card, 10 min
+f.card_txn_15m: number of earlier card payments with same card, 15 min
+f.card_30m: number of earlier card payments with same card, 30 min
+f.small_card_10m: number of earlier card payments of 100 Taka or less with same card, 10 min
+f.card_max_30m: largest earlier card payment with same card, 30 min
+f.card_max_120m: largest card payment with same card, 120 min, INC
+f.senders_15m: number of different accounts that sent transfers to this same payee account, 15 min, INC
+f.cp_senders_30m: number of different accounts that sent transfers to this same payee account, 30 min, INC
+f.senders_to_cp_60m: number of different accounts that sent transfers to this same payee account, 60 min, INC
+f.payers_60m: number of different accounts that sent EARLIER transfers to this same payee account, 60 min (not this one)
+f.cust_amt_60m: total amount of earlier transfers or logins of same customer, 60 min
+f.dev_big_60m: number of earlier transfers or MFS cash-outs of 10000 or more from same device, 60 min
+f.dev_fail_30m: number of earlier failed logins on same DEVICE, 30 min
+f.dev_people_60m: number of different customers among earlier logins or transfers on same device, 60 min
+f.devices_60m: number of different devices among customer's earlier logins, 60 min
+f.failed_25m: number of customer's earlier failed logins, 25 min
+f.failed_logins_20m / f.failed_logins_30m / f.failed_logins_45m / f.failed_logins_60m: number of customer's earlier failed logins in 20/30/45/60 min (no other windows exist)
+f.mins_since_fail: minutes since customer's latest failed login
+f.mins_since_login: minutes since customer's latest successful login
+f.mins_since_sim_swap: minutes since customer's latest SIM swap ("SIM was swapped 60 minutes ago or less" -> lte 60)
+f.mins_since_device_change: minutes since customer's latest device change
+f.mins_since_reset: minutes since customer's latest password reset
+f.last_reset_method: method of customer's latest earlier password reset
+f.new_device: new device of customer's latest device change
+f.last_memo: memo of account's latest earlier transfer
+f.last_out_memo: memo of account's latest earlier transfer or MFS cash-out
 
 EXAMPLE
-Text: "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
-Output: {"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true,"stop":true}
-
-Text: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
-Output: {"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false,"stop":false}
+Text 1: "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
+Text 2: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
+{"rules":[{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true,"stop":true},{"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false,"stop":false}]}
 """.strip()
 
 
@@ -122,6 +107,11 @@ class CompileError(Exception):
     pass
 
 
+class RateLimited(CompileError):
+    pass
+
+
+# ------------------------------------------------------------------ validation of model output
 def _norm_cond(c, depth=0):
     if depth > 12 or not isinstance(c, dict):
         raise CompileError("bad condition")
@@ -141,6 +131,10 @@ def _norm_cond(c, depth=0):
             raise CompileError("list op needs array")
         if op in ("gt", "gte", "lt", "lte") and not (isinstance(val, (int, float)) and not isinstance(val, bool)):
             raise CompileError("numeric op needs number")
+        if fact not in ALL_KEYWORDS and "event." + fact in ALL_KEYWORDS:
+            fact = "event." + fact
+        if fact not in ALL_KEYWORDS and "f." + fact in ALL_KEYWORDS:
+            fact = "f." + fact
         if fact not in ALL_KEYWORDS and not fact.startswith("undefined."):
             log.warning("unknown fact %s -> treated as missing", fact)
         return {"fact": fact, "op": op, "value": val}
@@ -154,7 +148,7 @@ def normalize(obj):
     dec, reason = then.get("decision"), then.get("reason")
     if dec not in DECISIONS or reason not in REASONS:
         raise CompileError(f"bad outcome {dec} {reason}")
-    freeze = bool(then.get("freeze", False)) and dec == "DECLINE"
+    freeze = then.get("freeze", False) is True and dec == "DECLINE"
     stop = obj.get("stop")
     if not isinstance(stop, bool):
         raise CompileError("stop missing")
@@ -163,7 +157,7 @@ def normalize(obj):
 
 
 def _extract_json(text):
-    text = text.strip()
+    text = (text or "").strip()
     m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
     if m:
         text = m.group(1)
@@ -173,7 +167,8 @@ def _extract_json(text):
     return json.loads(text[s:e + 1])
 
 
-_client: httpx.AsyncClient | None = None
+# ------------------------------------------------------------------ model calls
+_client = None
 
 
 def client():
@@ -183,57 +178,89 @@ def client():
     return _client
 
 
-async def _call_model(model, text):
-    key = os.environ.get("OPENROUTER_API_KEY")
+# model -> monotonic time until which we skip it (after a 429)
+_cooldown: dict[str, float] = {}
+
+
+def _user_msg(texts):
+    return "\n".join(f"Text {i + 1}: {json.dumps(t, ensure_ascii=False)}" for i, t in enumerate(texts))
+
+
+async def _call_model(model, texts):
+    provider, mid = model.split(":", 1) if ":" in model and model.split(":", 1)[0] in ("groq", "openrouter") \
+        else ("openrouter", model)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": _user_msg(texts)}]
+    if provider == "groq":
+        url, key = GROQ_URL, os.environ.get("GROQ_API_KEY") or os.environ.get("GROK_API_KEY")
+        body = {"model": mid, "temperature": 0, "max_completion_tokens": 1500 + 700 * len(texts),
+                "messages": messages, "response_format": {"type": "json_object"}}
+        if "gpt-oss" in mid:
+            body.update(reasoning_effort=REASONING_EFFORT, include_reasoning=False)
+        elif "qwen" in mid:
+            body.update(reasoning_format="hidden")
+    else:
+        url, key = OPENROUTER_URL, os.environ.get("OPENROUTER_API_KEY")
+        body = {"model": mid, "temperature": 0, "max_tokens": 800 + 500 * len(texts), "messages": messages,
+                "reasoning": {"enabled": False, "exclude": True}}
     if not key:
-        raise CompileError("OPENROUTER_API_KEY not set")
-    body = {
-        "model": model,
-        "temperature": 0,
-        "max_tokens": 1500,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"},
-        ],
-    }
+        raise CompileError(f"no key for {model}")
     t0 = time.time()
-    r = await client().post(API_URL, json=body, headers={"Authorization": f"Bearer {key}"})
-    r.raise_for_status()
-    content = r.json()["choices"][0]["message"]["content"]
-    rule = normalize(_extract_json(content))
-    log.info("compiled with %s in %.2fs", model, time.time() - t0)
-    return rule
+    r = await client().post(url, json=body, headers={"Authorization": f"Bearer {key}"})
+    if r.status_code == 429:
+        retry = 20.0
+        m = re.search(r"try again in ([\d.]+)s", r.text)
+        if m:
+            retry = float(m.group(1))
+        raise RateLimited(f"429 retry in {retry}s", retry)
+    if r.status_code >= 400:
+        raise CompileError(f"HTTP {r.status_code}: {r.text[:200]}")
+    msg = r.json()["choices"][0]["message"]
+    data = _extract_json(msg.get("content") or "")
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list) and len(texts) == 1 and isinstance(data, dict) and "when" in data:
+        rules = [data]
+    if not isinstance(rules, list) or len(rules) != len(texts):
+        raise CompileError("wrong number of rules")
+    out = []
+    for r_ in rules:
+        try:
+            out.append(normalize(r_))
+        except CompileError as ex:
+            log.warning("%s produced invalid rule: %r", model, ex)
+            out.append(None)
+    log.info("compiled %d text(s) with %s in %.2fs", len(texts), model, time.time() - t0)
+    return out
 
 
-async def _compile_text_uncached(text):
-    """Race the models; prefer earlier models in MODELS, but don't wait long once one answer is in."""
-    tasks = {asyncio.create_task(_call_model(m, text)): i for i, m in enumerate(MODELS)}
-    results = {}
-    first_ok_at = None
-    pending = set(tasks)
-    while pending:
-        timeout = None
-        if first_ok_at is not None:
-            timeout = max(0.0, first_ok_at + PREFER_GRACE - time.time())
-        done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-        if not done:
+async def _compile_batch(texts):
+    """Returns list aligned with texts: rule dict or None. Tries models in order."""
+    result = [None] * len(texts)
+    todo = list(range(len(texts)))
+    for model in MODELS:
+        if not todo:
             break
-        for t in done:
-            try:
-                results[tasks[t]] = t.result()
-                if first_ok_at is None:
-                    first_ok_at = time.time()
-            except Exception as ex:  # noqa
-                log.warning("model %s failed: %r", MODELS[tasks[t]], ex)
-        if 0 in results:
-            break
-    for t in pending:
-        t.cancel()
-    if not results:
-        raise CompileError("all models failed")
-    return results[min(results)]
+        if _cooldown.get(model, 0) > time.monotonic():
+            continue
+        try:
+            got = await _call_model(model, [texts[i] for i in todo])
+        except RateLimited as ex:
+            _cooldown[model] = time.monotonic() + min(ex.args[1], 60)
+            log.warning("%s rate limited (%s)", model, ex.args[0])
+            continue
+        except Exception as ex:
+            log.warning("%s failed: %r", model, ex)
+            continue
+        still = []
+        for i, rule in zip(todo, got):
+            if rule is None:
+                still.append(i)
+            else:
+                result[i] = rule
+        todo = still
+    return result
 
 
+# ------------------------------------------------------------------ cache + public API
 _cache: dict[str, dict] = {}
 _inflight: dict[str, asyncio.Future] = {}
 
@@ -255,40 +282,40 @@ def _save_cache():
         pass
 
 
+async def compile_texts(texts):
+    """Compile many texts with one model request for all uncached ones. Returns {text: rule|None}."""
+    loop = asyncio.get_running_loop()
+    mine = []
+    for t in dict.fromkeys(texts):
+        if t not in _cache and t not in _inflight:
+            _inflight[t] = loop.create_future()
+            mine.append(t)
+    if mine:
+        try:
+            rules = await _compile_batch(mine)
+        except Exception:
+            log.exception("batch compile crashed")
+            rules = [None] * len(mine)
+        for t, r in zip(mine, rules):
+            if r is not None:
+                _cache[t] = r
+            fut = _inflight.pop(t)
+            fut.set_result(r)
+        if any(r is not None for r in rules):
+            _save_cache()
+    out = {}
+    for t in texts:
+        if t in _cache:
+            out[t] = _cache[t]
+        elif t in _inflight:
+            out[t] = await asyncio.shield(_inflight[t])
+        else:
+            out[t] = None  # failed in this attempt
+    return out
+
+
 async def compile_text(text):
-    if text in _cache:
-        return _cache[text]
-    if text in _inflight:
-        return await asyncio.shield(_inflight[text])
-    fut = asyncio.get_running_loop().create_future()
-    _inflight[text] = fut
-    try:
-        rule = None
-        for attempt in range(2):
-            try:
-                rule = await _compile_text_uncached(text)
-                break
-            except Exception as ex:
-                log.warning("compile attempt %d failed: %r", attempt, ex)
-        if rule is None:
-            raise CompileError("compile failed")
-        _cache[text] = rule
-        _save_cache()
-        fut.set_result(rule)
-        return rule
-    except Exception as ex:
-        fut.set_exception(ex)
-        fut.exception()  # mark retrieved
-        raise
-    finally:
-        _inflight.pop(text, None)
-
-
-async def compile_rule(rule):
-    """rule: {id, priority, enabled, text}. Returns compiled dict or None on failure."""
-    try:
-        c = await compile_text(rule.get("text", ""))
-    except Exception as ex:
-        log.error("rule %s failed to compile: %r", rule.get("id"), ex)
-        return None
-    return dict(c, id=rule["id"], priority=rule.get("priority", 0))
+    r = (await compile_texts([text]))[text]
+    if r is None:
+        raise CompileError("compile failed")
+    return r
