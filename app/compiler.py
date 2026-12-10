@@ -20,7 +20,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 MODELS = [m.strip() for m in os.environ.get(
     "MODELS",
-    "groq:openai/gpt-oss-120b,groq:qwen/qwen3.8-27b,groq:openai/gpt-oss-20b,"
+    "groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b,groq:qwen/qwen3.8-27b,"
     "openrouter:nvidia/nemotron-3-ultra-550b-a55b:free").split(",") if m.strip()]
 REASONING_EFFORT = os.environ.get("REASONING_EFFORT", "low")
 CALL_TIMEOUT = float(os.environ.get("CALL_TIMEOUT", "30"))
