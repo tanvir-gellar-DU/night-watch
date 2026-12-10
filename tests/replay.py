@@ -45,6 +45,10 @@ def diff(exp_status, exp, st, got):
 
 async def run(path, url=None, seed=False):
     night = json.load(open(path))
+    import uuid
+    suffix = "-" + uuid.uuid4().hex[:8]
+    for d in night["deliveries"]:
+        d["event"]["session_id"] = d["event"]["session_id"] + suffix
     if url:
         client = httpx.AsyncClient(base_url=url, timeout=10)
     else:

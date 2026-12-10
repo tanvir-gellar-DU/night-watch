@@ -31,6 +31,28 @@ async def root():
     return {"status": "ok", "service": "night-watch"}
 
 
+@app.get("/diag")
+async def diag():
+    """Connectivity check: which keys are set (booleans only) and whether Groq answers."""
+    import os
+    import time
+    import httpx
+    out = {"groq_key_set": bool(os.environ.get("GROQ_API_KEY") or os.environ.get("GROK_API_KEY")),
+           "openrouter_key_set": bool(os.environ.get("OPENROUTER_API_KEY")),
+           "cached_rules": len(compiler._cache), "spent_usd": round(compiler.SPENT["usd"], 4),
+           "models": compiler.MODELS}
+    key = os.environ.get("GROQ_API_KEY") or os.environ.get("GROK_API_KEY")
+    t0 = time.time()
+    try:
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.get("https://api.groq.com/openai/v1/models", headers={"Authorization": f"Bearer {key}"})
+        out["groq_status"] = r.status_code
+    except Exception as ex:
+        out["groq_error"] = type(ex).__name__ + ": " + str(ex)[:150]
+    out["groq_ms"] = int((time.time() - t0) * 1000)
+    return out
+
+
 def err(status, code):
     return JSONResponse({"error": code}, status_code=status)
 
