@@ -58,7 +58,8 @@ def err(status, code):
 
 
 def payload_key(e):
-    return json.dumps(e, sort_keys=True, ensure_ascii=False)
+    # Organizer clarification: a duplicate has the same payload except received_at may differ.
+    return json.dumps({k: v for k, v in e.items() if k != "received_at"}, sort_keys=True, ensure_ascii=False)
 
 
 @app.post("/decide")

@@ -317,9 +317,10 @@ class Session:
                 decision = matched[-1]["decision"]
             else:
                 decision = max((r["decision"] for r in matched), key=lambda d: SEVERITY[d])
+            # Organizer clarification: reasons only from matched rules whose decision is the winning one.
             reasons = []
             for r in matched:
-                if r["reason"] != "NONE" and r["reason"] not in reasons:
+                if r["decision"] == decision and r["reason"] != "NONE" and r["reason"] not in reasons:
                     reasons.append(r["reason"])
             reasons = reasons or ["NONE"]
         else:

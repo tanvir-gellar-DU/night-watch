@@ -149,3 +149,39 @@ async def main_():
 
 
 asyncio.run(main_())
+
+
+async def clarifications():
+    """Organizer clarifications: winning-decision reasons only; received_at may differ on duplicates."""
+    compiler._cache["T-HOLD-ATO"] = {"when": {"fact": "event.amount", "op": "gte", "value": 10},
+                                     "decision": "HOLD", "reason": "ACCOUNT_TAKEOVER", "freeze": False, "stop": False}
+    compiler._cache["T-DECL-MULE"] = {"when": {"fact": "event.amount", "op": "gte", "value": 10},
+                                      "decision": "DECLINE", "reason": "MULE_ACTIVITY", "freeze": False, "stop": False}
+    compiler._cache["T-DECL-SCAM"] = {"when": {"fact": "event.amount", "op": "gte", "value": 10},
+                                      "decision": "DECLINE", "reason": "SOCIAL_ENGINEERING_SCAM", "freeze": False,
+                                      "stop": False}
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t", timeout=20)
+    rules = {"version": "C", "default": {"decision": "APPROVE", "reason": "NONE"}, "rules": [
+        {"id": "A", "priority": 1, "enabled": True, "text": "T-HOLD-ATO"},
+        {"id": "B", "priority": 2, "enabled": True, "text": "T-DECL-MULE"},
+        {"id": "C", "priority": 3, "enabled": True, "text": "T-DECL-SCAM"}]}
+    st = ev("CL", 1, "SESSION_START", 0, config={
+        "night_start": ts(0), "night_end": ts(100), "hold_capacity_per_hour": 5, "gap_timeout_ms": 1500,
+        "accounts": [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}], "rules": rules})
+    await c.post("/decide", content=json.dumps(st))
+    e = transfer("CL", 2, 1, 100)
+    b = (await c.post("/decide", content=json.dumps(e))).json()
+    check("strictest decision", b["decision"] == "DECLINE", b)
+    check("reasons only from winning-decision rules", b["reason_codes"] == ["MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM"], b)
+    check("matched_rules lists all matched", b["matched_rules"] == ["A", "B", "C"], b)
+    e2 = dict(e, received_at=ts(5))
+    r = await c.post("/decide", content=json.dumps(e2))
+    check("duplicate with different received_at replays", r.status_code == 200 and r.json() == b, r.json())
+    e3 = dict(e, amount=101)
+    r = await c.post("/decide", content=json.dumps(e3))
+    check("different payload still mismatches", r.json() == {"error": "PAYLOAD_MISMATCH"}, r.json())
+    print(f"\n{fails} failures (incl. clarifications)")
+    await c.aclose()
+
+
+asyncio.run(clarifications())
