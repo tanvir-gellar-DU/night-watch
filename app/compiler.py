@@ -137,6 +137,7 @@ def _norm_cond(c, depth=0):
             fact = "f." + fact
         if fact not in ALL_KEYWORDS and not fact.startswith("undefined."):
             log.warning("unknown fact %s -> treated as missing", fact)
+            fact = "undefined." + fact
         return {"fact": fact, "op": op, "value": val}
     raise CompileError(f"bad condition {c}")
 
@@ -232,11 +233,123 @@ async def _call_model(model, texts):
     return out
 
 
+VOTES = int(os.environ.get("VOTES", "3"))
+VOTE_GRACE = float(os.environ.get("VOTE_GRACE", "2.0"))
+
+
+def canon(c):
+    """Canonical condition: flatten all-in-all / any-in-any, collapse single-child groups."""
+    if "all" in c or "any" in c:
+        k = "all" if "all" in c else "any"
+        kids = []
+        for x in c[k]:
+            x = canon(x)
+            if k in x:
+                kids.extend(x[k])
+            else:
+                kids.append(x)
+        if len(kids) == 1:
+            return kids[0]
+        return {k: kids}
+    if "not" in c:
+        return {"not": canon(c["not"])}
+    return c
+
+
+_MASK = re.compile(r'"[^"]*"|“[^”]*”')
+_REASON_WORDS = [
+    ("ACCOUNT_TAKEOVER", r"as an? account takeover"),
+    ("MULE_ACTIVITY", r"as (?:a )?mule activity"),
+    ("SOCIAL_ENGINEERING_SCAM", r"as an? social engineering scam"),
+    ("CARD_TESTING", r"as (?:a )?card testing"),
+    ("DORMANT_REACTIVATION", r"as an? dormant reactivation"),
+    ("NONE", r"with no fraud reason"),
+]
+
+
+def outcome_from_text(text):
+    """The outcome wording is fixed by the spec (Rule Language §1.7), so read it deterministically.
+    Returns dict of the parts found unambiguously."""
+    t = _MASK.sub('""', text).lower().replace("’", "'")
+    out = {}
+    decs = set(re.findall(r"\b(approve|hold|decline)\s+it\b", t))
+    if len(decs) == 1:
+        out["decision"] = decs.pop().upper()
+    reasons = {code for code, pat in _REASON_WORDS if re.search(pat, t)}
+    if len(reasons) == 1:
+        out["reason"] = reasons.pop()
+    stop_t = bool(re.search(r"(?:don't|do not|never) check any further rules", t))
+    stop_f = bool(re.search(r"keep checking the rest", t))
+    if stop_t != stop_f:
+        out["stop"] = stop_t
+    out["freeze"] = bool(re.search(r"freez(?:e|ing) the account", t))
+    return out
+
+
+def finalize(rule, text):
+    rule = dict(rule, when=canon(rule["when"]))
+    det = outcome_from_text(text)
+    for k, v in det.items():
+        if rule.get(k) != v:
+            log.info("outcome %s overridden from text: %r -> %r", k, rule.get(k), v)
+            rule[k] = v
+    if rule["decision"] != "DECLINE":
+        rule["freeze"] = False
+    return rule
+
+
+async def _vote(model, texts):
+    """Ask the same model VOTES times in parallel; majority per text on the canonical rule."""
+    tasks = [asyncio.ensure_future(_call_model(model, texts)) for _ in range(VOTES)]
+    done_results = []
+    first_at = None
+    pending = set(tasks)
+    while pending:
+        timeout = None if first_at is None else max(0.0, first_at + VOTE_GRACE - time.monotonic())
+        done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not done:
+            break
+        for t in done:
+            try:
+                done_results.append(t.result())
+                if first_at is None:
+                    first_at = time.monotonic()
+            except Exception as ex:
+                if isinstance(ex, RateLimited):
+                    _cooldown[model] = time.monotonic() + min(ex.args[1], 60)
+                log.warning("%s vote call failed: %r", model, ex)
+    for t in pending:
+        t.cancel()
+    out = []
+    for i, text in enumerate(texts):
+        cands = [finalize(res[i], text) for res in done_results if res[i] is not None]
+        if not cands:
+            out.append(None)
+            continue
+        counts = {}
+        for c in cands:
+            k = json.dumps(c, sort_keys=True)
+            counts.setdefault(k, [0, c])[0] += 1
+        best = max(counts.values(), key=lambda v: v[0])
+        if len(counts) > 1:
+            log.warning("vote split %s for text %r", [v[0] for v in counts.values()], text[:60])
+        out.append(best[1])
+    return out
+
+
 async def _compile_batch(texts):
-    """Returns list aligned with texts: rule dict or None. Tries models in order."""
+    """Returns list aligned with texts: rule dict or None. Primary model votes; others fall through."""
     result = [None] * len(texts)
     todo = list(range(len(texts)))
-    for model in MODELS:
+    if VOTES > 1 and MODELS and _cooldown.get(MODELS[0], 0) <= time.monotonic():
+        got = await _vote(MODELS[0], texts)
+        todo = []
+        for i, rule in enumerate(got):
+            if rule is None:
+                todo.append(i)
+            else:
+                result[i] = rule
+    for model in MODELS[1:] if VOTES > 1 else MODELS:
         if not todo:
             break
         if _cooldown.get(model, 0) > time.monotonic():
@@ -255,7 +368,7 @@ async def _compile_batch(texts):
             if rule is None:
                 still.append(i)
             else:
-                result[i] = rule
+                result[i] = finalize(rule, texts[i])
         todo = still
     return result
 
