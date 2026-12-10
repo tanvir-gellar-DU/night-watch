@@ -2,7 +2,7 @@
 import re
 from datetime import datetime, date
 
-TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z)$")
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 SEGMENTS = {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"}
@@ -22,7 +22,7 @@ def parse_ts(s):
     if not isinstance(s, str) or not TS_RE.match(s):
         raise Invalid("INVALID_FIELD")
     try:
-        return int(datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp())
+        return int(datetime.fromisoformat(s).timestamp())
     except ValueError:
         raise Invalid("INVALID_FIELD")
 
@@ -236,4 +236,6 @@ def validate_shape(e):
     _check(e, "seq", "pos")
     _check(e, "ts", "ts")
     _check(e, "received_at", "ts")
+    if parse_ts(e["received_at"]) < parse_ts(e["ts"]):  # "never earlier than ts"
+        raise Invalid("INVALID_FIELD")
     VALIDATORS[e["type"]](e)
