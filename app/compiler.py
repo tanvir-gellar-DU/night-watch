@@ -55,7 +55,7 @@ CONVENTIONS (exact)
 KEYWORDS (write them exactly, with the "event." / "f." prefix)
 Event fields: event.type, event.amount, event.account_id, event.customer.id, event.customer.segment, event.customer.age_band, event.customer.account_age_days, event.customer.last_active_days (days since last active), event.customer.avg_monthly_out, event.customer.home_geo, event.geo (where made), event.device_id, event.rail, event.memo, event.counterparty.account_id, event.counterparty.bank, event.counterparty.name, event.counterparty.first_seen, event.agent_id, event.card_id, event.merchant.id, event.merchant.category, event.merchant.country, event.entry_mode, event.biller_category, event.source (salary payer), event.source_country (remittance origin), event.success (login worked), event.old_device_id, event.new_device_id, event.method (password reset method), event.beneficiary.account_id, event.beneficiary.bank, event.beneficiary.name, event.ref_seq, event.verdict.
 Built-ins: account.balance (available balance just before), txn.hour (Dhaka hour 0-23), txn.geo_is_home (bool: made in customer's home place), txn.amount_pct_of_monthly_avg (amount as whole % of avg monthly outgoing), counterparty.is_new (bool, payee never paid before), counterparty.first_seen_days (days since first paid this payee), counterparty.confirmed_fraud (bool, analysts confirmed payee as fraudster), counterparty.mins_since_beneficiary_add (minutes since customer added this payee as beneficiary).
-Features. Window = "in the N minutes before this one". INC = this event also counts ("including this one"/"counting this one too"); otherwise earlier events only. OUT = outgoing payments (transfers, MFS cash-outs, card payments or bill payments). Use the keyword whose description fits; it is defined even if worded differently.
+Features. Window = "in the N minutes before this one". INC = this event also counts ("including this one"/"counting this one too"); otherwise earlier events only. OUT = outgoing payments (transfers, MFS cash-outs, card payments or bill payments). Use the keyword whose description fits; it is defined even if worded differently. Feature names are irregular: copy them from this list, never build a name by pattern.
 f.out_count_10m / f.out_count_15m / f.out_count_20m / f.out_count_25m / f.out_count_30m: number of earlier OUT from same account in 10/15/20/25/30 min
 f.out_cnt_60m: number of earlier OUT from same account in 60 min
 f.out_sum_15m / f.out_sum_30m / f.out_sum_60m / f.out_sum_90m: total amount of earlier OUT from same account in N min
@@ -100,6 +100,13 @@ EXAMPLE
 Text 1: "Decline it as an account takeover and freeze the account when three things come together: the customer's latest SIM swap was 60 minutes ago or less, it's a transfer to a payee this customer has never paid before, and either the amount is at least 50000 Taka or this account already made at least 1 outgoing payment (a transfer, MFS cash-out, card payment or bill payment) in the 10 minutes before this one. Once that matches, don't check any further rules."
 Text 2: "If the customer has failed to log in 2 or more times in the 45 minutes before this event, and their SIM was swapped 60 minutes ago or less, hold it for the analysts as an account takeover, and keep checking the rest."
 {"rules":[{"when":{"all":[{"fact":"f.mins_since_sim_swap","op":"lte","value":60},{"fact":"counterparty.is_new","op":"eq","value":true},{"any":[{"fact":"event.amount","op":"gte","value":50000},{"fact":"f.out_count_10m","op":"gte","value":1}]}]},"decision":"DECLINE","reason":"ACCOUNT_TAKEOVER","freeze":true,"stop":true},{"when":{"all":[{"fact":"f.failed_logins_45m","op":"gte","value":2},{"fact":"f.mins_since_sim_swap","op":"lte","value":60}]},"decision":"HOLD","reason":"ACCOUNT_TAKEOVER","freeze":false,"stop":false}]}
+
+MORE EXAMPLES
+Text 1: "When the payee's bank is one of these: \"Dhaka Bank\", \"City Bank\", and it is not the case that either the payee was added as a beneficiary 30 minutes ago or less or the amount is less than 2000 Taka, decline it as mule activity, and keep checking the rest."
+Text 2: "Approve it with no fraud reason and don't check any further rules if three things hold: the customer's segment is business, the previous transfer memo from this account is missing or null, and the number of different accounts that sent transfers to this payee in the 60 minutes before this one, this transfer included, is the string \"2\"."
+Text 3: "If either the customer's credit score is less than 300 or both the customer's account was opened no more than 30 days ago and their age band is none of these: \"60+\", hold it for the analysts as a dormant reactivation and keep checking the rest."
+Text 4: "Hold it as card testing and keep checking the rest if the card has been used for 5 or more card payments in the 10 minutes before this one and either the merchant sells something that contains any of these, ignoring case: \"gift\", \"Crypto\" or the merchant category is one of an empty list of values, which is never true."
+{"rules":[{"when":{"all":[{"fact":"event.counterparty.bank","op":"in","value":["Dhaka Bank","City Bank"]},{"not":{"any":[{"fact":"counterparty.mins_since_beneficiary_add","op":"lte","value":30},{"fact":"event.amount","op":"lt","value":2000}]}}]},"decision":"DECLINE","reason":"MULE_ACTIVITY","freeze":false,"stop":false},{"when":{"all":[{"fact":"event.customer.segment","op":"eq","value":"BUSINESS"},{"fact":"f.last_memo","op":"is_missing","value":null},{"fact":"f.senders_to_cp_60m","op":"eq","value":"2"}]},"decision":"APPROVE","reason":"NONE","freeze":false,"stop":true},{"when":{"any":[{"fact":"undefined.credit_score","op":"lt","value":300},{"all":[{"fact":"event.customer.account_age_days","op":"lte","value":30},{"fact":"event.customer.age_band","op":"not_in","value":["60+"]}]}]},"decision":"HOLD","reason":"DORMANT_REACTIVATION","freeze":false,"stop":false},{"when":{"all":[{"fact":"f.card_count_10m","op":"gte","value":5},{"any":[{"fact":"event.merchant.category","op":"contains_any","value":["gift","Crypto"]},{"fact":"event.merchant.category","op":"in","value":[]}]}]},"decision":"HOLD","reason":"CARD_TESTING","freeze":false,"stop":false}]}
 """.strip()
 
 
@@ -136,10 +143,44 @@ def _norm_cond(c, depth=0):
         if fact not in ALL_KEYWORDS and "f." + fact in ALL_KEYWORDS:
             fact = "f." + fact
         if fact not in ALL_KEYWORDS and not fact.startswith("undefined."):
-            log.warning("unknown fact %s -> treated as missing", fact)
-            fact = "undefined." + fact
+            alias = feature_alias(fact)
+            if alias:
+                log.warning("invented feature %s -> %s", fact, alias)
+                fact = alias
+            else:
+                log.warning("unknown fact %s -> treated as missing", fact)
+                fact = "undefined." + fact
         return {"fact": fact, "op": op, "value": val}
     raise CompileError(f"bad condition {c}")
+
+
+# Feature families with irregular names: window (minutes) -> real keyword.
+FAMILIES = [
+    (("sender", "senders", "payer_count", "cp_send"), {15: "f.senders_15m", 30: "f.cp_senders_30m",
+                                                     60: "f.senders_to_cp_60m"}),
+    (("out_count", "out_cnt", "outgoing_count", "out_payments"), {10: "f.out_count_10m", 15: "f.out_count_15m",
+                                                                  20: "f.out_count_20m", 25: "f.out_count_25m",
+                                                                  30: "f.out_count_30m", 60: "f.out_cnt_60m"}),
+    (("card_cnt", "card_count", "card_txn", "card_payments", "card_"), {5: "f.card_cnt_5m", 10: "f.card_count_10m",
+                                                                        15: "f.card_txn_15m", 30: "f.card_30m"}),
+    (("failed", "fail_login", "failed_login"), {20: "f.failed_logins_20m", 25: "f.failed_25m",
+                                               30: "f.failed_logins_30m", 45: "f.failed_logins_45m",
+                                               60: "f.failed_logins_60m"}),
+]
+
+
+def feature_alias(fact):
+    """Map an invented f.<stem>_<N>m to the real feature of the same family and window, if any."""
+    m = re.fullmatch(r"f\.([a-z_]+?)_(\d+)m", fact)
+    if not m:
+        return None
+    stem, n = m.group(1), int(m.group(2))
+    if any(w in stem for w in ("max", "sum", "amt", "small", "big", "dev", "inc", "new", "cash", "bill", "agent")):
+        return None
+    for keys, windows in FAMILIES:
+        if any(k in stem + "_" for k in keys):
+            return windows.get(n)
+    return None
 
 
 def normalize(obj):
@@ -179,6 +220,22 @@ def client():
     return _client
 
 
+# $ per 1M tokens (input, output), Groq console Dec 2026
+PRICES = {"openai/gpt-oss-120b": (0.33, 0.71), "openai/gpt-oss-20b": (0.17, 0.36), "qwen/qwen3.8-27b": (0.80, 4.00)}
+MAX_SPEND = float(os.environ.get("MAX_SPEND", "2.4"))
+SPENT = {"usd": 0.0, "calls": 0}
+
+
+def _track_cost(mid, usage):
+    pin, pout = PRICES.get(mid, (0.0, 0.0))
+    SPENT["usd"] += (usage.get("prompt_tokens", 0) * pin + usage.get("completion_tokens", 0) * pout) / 1e6
+    SPENT["calls"] += 1
+
+
+def frugal():
+    return SPENT["usd"] >= MAX_SPEND
+
+
 # model -> monotonic time until which we skip it (after a 429)
 _cooldown: dict[str, float] = {}
 
@@ -187,7 +244,7 @@ def _user_msg(texts):
     return "\n".join(f"Text {i + 1}: {json.dumps(t, ensure_ascii=False)}" for i, t in enumerate(texts))
 
 
-async def _call_model(model, texts):
+async def _call_model(model, texts, effort=None):
     provider, mid = model.split(":", 1) if ":" in model and model.split(":", 1)[0] in ("groq", "openrouter") \
         else ("openrouter", model)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": _user_msg(texts)}]
@@ -196,7 +253,7 @@ async def _call_model(model, texts):
         body = {"model": mid, "temperature": 0, "max_completion_tokens": 1500 + 700 * len(texts),
                 "messages": messages, "response_format": {"type": "json_object"}}
         if "gpt-oss" in mid:
-            body.update(reasoning_effort=REASONING_EFFORT, include_reasoning=False)
+            body.update(reasoning_effort=effort or REASONING_EFFORT, include_reasoning=False)
         elif "qwen" in mid:
             body.update(reasoning_format="hidden")
     else:
@@ -215,7 +272,9 @@ async def _call_model(model, texts):
         raise RateLimited(f"429 retry in {retry}s", retry)
     if r.status_code >= 400:
         raise CompileError(f"HTTP {r.status_code}: {r.text[:200]}")
-    msg = r.json()["choices"][0]["message"]
+    js = r.json()
+    _track_cost(mid, js.get("usage") or {})
+    msg = js["choices"][0]["message"]
     data = _extract_json(msg.get("content") or "")
     rules = data.get("rules") if isinstance(data, dict) else None
     if not isinstance(rules, list) and len(texts) == 1 and isinstance(data, dict) and "when" in data:
@@ -234,7 +293,7 @@ async def _call_model(model, texts):
 
 
 VOTES = int(os.environ.get("VOTES", "3"))
-VOTE_GRACE = float(os.environ.get("VOTE_GRACE", "2.0"))
+VOTE_GRACE = float(os.environ.get("VOTE_GRACE", "3.0"))
 
 
 def canon(c):
@@ -298,14 +357,32 @@ def finalize(rule, text):
     return rule
 
 
+ESCALATE_VOTES = int(os.environ.get("ESCALATE_VOTES", "2"))
+ESCALATE_EFFORT = os.environ.get("ESCALATE_EFFORT", "low")
+
+
 async def _vote(model, texts):
-    """Ask the same model VOTES times in parallel; majority per text on the canonical rule."""
-    tasks = [asyncio.ensure_future(_call_model(model, texts)) for _ in range(VOTES)]
+    """VOTES parallel calls; if any text's votes disagree, ESCALATE_VOTES more at higher effort.
+    Majority per text on the canonical rule."""
+    n = 1 if frugal() else VOTES
+    results = await _gather_votes(model, texts, [None] * n)
+    split = any(len({json.dumps(finalize(r[i], t), sort_keys=True) for r in results if r[i] is not None}) > 1
+                for i, t in enumerate(texts))
+    missing = any(all(r[i] is None for r in results) for i in range(len(texts)))
+    if (split or missing) and not frugal() and ESCALATE_VOTES > 0:
+        log.warning("escalating %d text(s): votes split=%s missing=%s", len(texts), split, missing)
+        results += await _gather_votes(model, texts, [ESCALATE_EFFORT] * ESCALATE_VOTES, grace=2.0)
+    return _majority(texts, results)
+
+
+async def _gather_votes(model, texts, efforts, grace=None):
+    tasks = [asyncio.ensure_future(_call_model(model, texts, e)) for e in efforts]
+    grace = VOTE_GRACE if grace is None else grace
     done_results = []
     first_at = None
     pending = set(tasks)
     while pending:
-        timeout = None if first_at is None else max(0.0, first_at + VOTE_GRACE - time.monotonic())
+        timeout = None if first_at is None else max(0.0, first_at + grace - time.monotonic())
         done, pending = await asyncio.wait(pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         if not done:
             break
@@ -320,6 +397,10 @@ async def _vote(model, texts):
                 log.warning("%s vote call failed: %r", model, ex)
     for t in pending:
         t.cancel()
+    return done_results
+
+
+def _majority(texts, done_results):
     out = []
     for i, text in enumerate(texts):
         cands = [finalize(res[i], text) for res in done_results if res[i] is not None]
